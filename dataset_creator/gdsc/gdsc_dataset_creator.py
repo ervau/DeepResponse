@@ -24,7 +24,16 @@ class GDSCDatasetCreator(BaseDatasetCreator):
         "methylation",
     ]
 
-    def __init__(self, missing_val_threshold: float = 0.75) -> None:
+    #: Response columns searched for when ``target="auc"``.
+    AUC_COLUMN_ALIASES = {"auc", "aucpublished", "auc_published", "areaunderthecurve"}
+
+    def __init__(
+        self, missing_val_threshold: float = 0.75, target: str = "pic50"
+    ) -> None:
+        target = str(target or "pic50").lower()
+        if target not in {"pic50", "auc"}:
+            raise ValueError(f"target must be 'pic50' or 'auc', got {target!r}")
+        self.target = target
         """Initialize the GDSC dataset creator."""
         base_dir = Path(__file__).resolve().parent
         super().__init__(base_dir)
@@ -715,11 +724,35 @@ class GDSCDatasetCreator(BaseDatasetCreator):
             ].copy()
         return merged
 
+    def _resolve_auc_column(self, merged: pd.DataFrame) -> str:
+        """Find the published AUC column, needed only when target == 'auc'."""
+        lookup = {self.clean_string(c): c for c in merged.columns}
+        for alias in self.AUC_COLUMN_ALIASES:
+            if alias in lookup:
+                return lookup[alias]
+        raise ValueError(
+            "target='auc' needs an AUC column in "
+            f"{self.drug_response_path}; looked for {sorted(self.AUC_COLUMN_ALIASES)} "
+            f"and found {list(merged.columns)}"
+        )
+
     def _finalize_response_records(
         self, merged: pd.DataFrame, ic50_col: str
     ) -> pd.DataFrame:
-        """Compute pic50, remove unsafe pairs, and keep one median row per (smiles, cell)."""
-        merged["pic50"] = -np.log10(merged[ic50_col] * 1e-6)
+        """Compute the target, remove unsafe pairs, and keep one median row per (smiles, cell)."""
+        if self.target == "auc":
+            auc_col = self._resolve_auc_column(merged)
+            auc = pd.to_numeric(merged[auc_col], errors="coerce")
+            # 1 - AUC keeps "higher means more sensitive", the convention the
+            # ranking loss and the binary metrics already assume for pIC50.
+            merged["pic50"] = 1.0 - auc
+            # Replicate-spread cut, rescaled from log units to the 0-1 AUC range.
+            variance_threshold = 0.25
+            logger.info("GDSC target: 1 - AUC from column %r.", auc_col)
+        else:
+            merged["pic50"] = -np.log10(merged[ic50_col] * 1e-6)
+            variance_threshold = 1.0
+            logger.info("GDSC target: pIC50 from column %r.", ic50_col)
         keep_cols = ["cell_line_name", "drug_name", "smiles", "pic50"]
         if "drug_id" in merged.columns:
             keep_cols.append("drug_id")
@@ -729,7 +762,7 @@ class GDSCDatasetCreator(BaseDatasetCreator):
             .copy()
         )
         records = self._aggregate_molecule_cell_pic50(
-            records, variance_threshold_log=1.0
+            records, variance_threshold_log=variance_threshold
         )
         if records.empty:
             raise ValueError("No usable GDSC records after filtering.")

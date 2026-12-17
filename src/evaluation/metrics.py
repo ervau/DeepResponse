@@ -18,16 +18,31 @@ from sklearn.metrics import (
     precision_score,
     r2_score,
     recall_score,
+    roc_auc_score,
 )
 
 from config.constants import BINARY_THRESHOLD
+
+METRIC_KEYS: tuple[str, ...] = (
+    "mse", "rmse", "mae", "r2", "pcc", "pcc_p", "scc", "scc_p",
+    "accuracy", "precision", "recall", "f1", "mcc",
+    "roc_auc", "positive_rate", "baseline_accuracy",
+)
+
 
 def compute_metrics(
     y_true: ArrayLike,
     y_pred: ArrayLike,
     binary_threshold: float = BINARY_THRESHOLD,
+    thresholds: ArrayLike | None = None,
 ) -> dict[str, float]:
-    """Compute regression and binary classification metrics."""
+    """Compute regression and binary classification metrics.
+
+    *thresholds* carries one cut-off per sample, which is how per-drug waterfall
+    thresholds reach the binary metrics; with None every sample is cut at
+    *binary_threshold*. ``baseline_accuracy`` is what always predicting the
+    majority class would score, so accuracy is never read on its own.
+    """
     y_true = _convert_1d_numpy(y_true)
     y_pred = _convert_1d_numpy(y_pred)
 
@@ -36,39 +51,69 @@ def compute_metrics(
             f"y_true and y_pred length mismatch: {y_true.shape[0]} != {y_pred.shape[0]}"
         )
 
+    if thresholds is None:
+        cut = np.full(y_true.shape[0], float(binary_threshold), dtype=np.float64)
+    else:
+        cut = _convert_1d_numpy(thresholds).astype(np.float64)
+        if cut.shape[0] != y_true.shape[0]:
+            raise ValueError(
+                f"thresholds length mismatch: {cut.shape[0]} != {y_true.shape[0]}"
+            )
+
     valid_mask = np.isfinite(y_true) & np.isfinite(y_pred)
     if not valid_mask.all():
         y_true = y_true[valid_mask]
         y_pred = y_pred[valid_mask]
+        cut = cut[valid_mask]
 
     _nan = float("nan")
     n_samples = y_true.shape[0]
     if n_samples == 0:
-        return dict.fromkeys(
-            ("mse", "rmse", "mae", "r2", "pcc", "pcc_p", "scc", "scc_p",
-             "accuracy", "precision", "recall", "f1", "mcc"),
-            _nan,
-        )
+        return dict.fromkeys(METRIC_KEYS, _nan)
 
     mse = float(mean_squared_error(y_true, y_pred))
     rmse = float(np.sqrt(mse))
     mae = float(mean_absolute_error(y_true, y_pred))
     r2 = float(r2_score(y_true, y_pred))
 
-    if n_samples > 2 and np.std(y_true) > 0.0 and np.std(y_pred) > 0.0:
+    # A constant array can still carry a float-rounding std near 1e-16, which
+    # slips past a bare > 0.0 test and yields a meaningless correlation.
+    _CONSTANT_TOL = 1e-12
+    if (
+        n_samples > 2
+        and np.std(y_true) > _CONSTANT_TOL
+        and np.std(y_pred) > _CONSTANT_TOL
+    ):
         pcc, pcc_p = pearsonr(y_true, y_pred)
         scc, scc_p = spearmanr(y_true, y_pred)
         pcc, pcc_p, scc, scc_p = float(pcc), float(pcc_p), float(scc), float(scc_p)
     else:
         pcc = pcc_p = scc = scc_p = _nan
 
-    y_true_binary = (y_true >= binary_threshold).astype(int)
-    y_pred_binary = (y_pred >= binary_threshold).astype(int)
+    y_true_binary = (y_true >= cut).astype(int)
+    y_pred_binary = (y_pred >= cut).astype(int)
     accuracy = float(accuracy_score(y_true_binary, y_pred_binary))
     precision = float(precision_score(y_true_binary, y_pred_binary, zero_division=0))
     recall = float(recall_score(y_true_binary, y_pred_binary, zero_division=0))
     f1 = float(f1_score(y_true_binary, y_pred_binary, zero_division=0))
     mcc = float(matthews_corrcoef(y_true_binary, y_pred_binary))
+
+    positives = int(y_true_binary.sum())
+    positive_rate = positives / n_samples
+    baseline_accuracy = max(positive_rate, 1.0 - positive_rate)
+
+    # ROC-AUC scores the continuous prediction, so it does not move when the
+    # cut-off moves. It is undefined when the truth holds a single class, which
+    # a small fold or a drug nothing responds to can produce.
+    if 0 < positives < n_samples:
+        roc_auc = float(roc_auc_score(y_true_binary, y_pred))
+    else:
+        roc_auc = _nan
+        logging.info(
+            "ROC-AUC undefined: this split holds one class only (%d/%d positive).",
+            positives,
+            n_samples,
+        )
 
     return {
         "mse": mse,
@@ -84,6 +129,9 @@ def compute_metrics(
         "recall": recall,
         "f1": f1,
         "mcc": mcc,
+        "roc_auc": roc_auc,
+        "positive_rate": float(positive_rate),
+        "baseline_accuracy": float(baseline_accuracy),
     }
 
 
@@ -229,11 +277,26 @@ def evaluate_test_metrics(
     fold_idx: int | str | None = None,
     output_dir: Path | str | None = None,
     sample_metadata: pd.DataFrame | None = None,
+    drug_thresholds: dict[str, float] | str | Path | None = None,
+    drug_column: str = "drug_name",
 ) -> dict[str, float]:
-    """Evaluate predictions and optionally log/visualize metrics."""
+    """Evaluate predictions and optionally log/visualize metrics.
+
+    *drug_thresholds* is a table fitted on the training split (a mapping, or the
+    path of one written by ``src.evaluation.thresholds``). Rows are matched on
+    *drug_column* in *sample_metadata*; without either, the global cut-off applies.
+    """
     y_true_array = _convert_1d_numpy(y_true)
     y_pred_array = _convert_1d_numpy(y_pred)
-    metrics = compute_metrics(y_true_array, y_pred_array)
+    per_sample_thresholds = _resolve_sample_thresholds(
+        drug_thresholds=drug_thresholds,
+        sample_metadata=sample_metadata,
+        drug_column=drug_column,
+        n_samples=y_true_array.shape[0],
+    )
+    metrics = compute_metrics(
+        y_true_array, y_pred_array, thresholds=per_sample_thresholds
+    )
 
     grouped_metrics = _compute_grouped_metrics(
         y_true_array=y_true_array,
@@ -246,6 +309,18 @@ def evaluate_test_metrics(
         "Test results: RMSE=%.4f, MAE=%.4f, R2=%.4f, PCC=%.4f, SCC=%.4f",
         metrics["rmse"], metrics["mae"], metrics["r2"], metrics["pcc"], metrics["scc"],
     )
+    logging.info(
+        "Classification: ROC-AUC=%.4f, F1=%.4f, accuracy=%.4f (majority baseline=%.4f, "
+        "positives=%.1f%%)",
+        metrics["roc_auc"], metrics["f1"], metrics["accuracy"],
+        metrics["baseline_accuracy"], 100.0 * metrics["positive_rate"],
+    )
+    if metrics["accuracy"] <= metrics["baseline_accuracy"]:
+        logging.warning(
+            "Accuracy (%.4f) does not beat always predicting the majority class "
+            "(%.4f); read ROC-AUC instead.",
+            metrics["accuracy"], metrics["baseline_accuracy"],
+        )
     _log_grouped_metrics(grouped_metrics)
 
     if comet is not None:
@@ -290,6 +365,44 @@ def _convert_1d_numpy(values) -> np.ndarray:
     if isinstance(values, (pd.DataFrame, pd.Series)):
         values = values.to_numpy()
     return np.asarray(values).reshape(-1)
+
+
+def _resolve_sample_thresholds(
+    *,
+    drug_thresholds: dict[str, float] | str | Path | None,
+    sample_metadata: pd.DataFrame | None,
+    drug_column: str,
+    n_samples: int,
+) -> np.ndarray | None:
+    """Expand a per-drug threshold table into one cut-off per evaluated row."""
+    if drug_thresholds is None:
+        return None
+
+    from config.constants import BINARY_THRESHOLD as _fallback
+    from src.evaluation.thresholds import load_drug_thresholds, resolve_thresholds
+
+    table = (
+        drug_thresholds
+        if isinstance(drug_thresholds, dict)
+        else load_drug_thresholds(drug_thresholds)
+    )
+    if sample_metadata is None or drug_column not in sample_metadata.columns:
+        logging.warning(
+            "Per-drug thresholds were supplied but %r is not in the sample metadata; "
+            "falling back to the global cut-off.",
+            drug_column,
+        )
+        return None
+    if len(sample_metadata) != n_samples:
+        logging.warning(
+            "Sample metadata length (%d) does not match prediction length (%d); "
+            "falling back to the global cut-off.",
+            len(sample_metadata), n_samples,
+        )
+        return None
+    return resolve_thresholds(
+        sample_metadata[drug_column].tolist(), table, fallback=_fallback
+    )
 
 
 def _build_prediction_artifact(

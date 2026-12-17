@@ -12,6 +12,7 @@ from src.dataset.cell_stratified_dataset_strategy import CellStratifiedDatasetSt
 from src.dataset.cross_domain_dataset_strategy import CrossDomainDatasetStrategy
 from src.dataset.drug_cell_stratified_dataset_strategy import DrugCellStratifiedDatasetStrategy
 from src.dataset.drug_stratified_dataset_strategy import DrugStratifiedDatasetStrategy
+from src.dataset.patient_grouped_dataset_strategy import PatientGroupedDatasetStrategy
 from src.dataset.base_dataset_strategy import (
     OMICS_ORDER,
     load_gene_axis,
@@ -219,6 +220,11 @@ class StrategyResolver:
         if split_type == "cell_stratified":
             return self._resolved(
                 CellStratifiedDatasetStrategy(dataset_path, **dataset_kwargs),
+                StratifiedSplitTrainingStrategy(),
+            )
+        if split_type == "patient_grouped":
+            return self._resolved(
+                PatientGroupedDatasetStrategy(dataset_path, **dataset_kwargs),
                 StratifiedSplitTrainingStrategy(),
             )
         if split_type == "drug_stratified":

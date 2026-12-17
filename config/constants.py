@@ -9,6 +9,7 @@ DATA_SOURCES: Set[str] = {"depmap", "gdsc", "ccle", "custom"}
 SPLIT_TYPES: Set[str] = {
     "random",
     "cell_stratified",
+    "patient_grouped",
     "drug_stratified",
     "drug_cell_stratified",
     "cross_domain",
