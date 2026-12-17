@@ -10,6 +10,7 @@ SPLIT_TYPES: Set[str] = {
     "random",
     "cell_stratified",
     "patient_grouped",
+    "leave_source_out",
     "drug_stratified",
     "drug_cell_stratified",
     "cross_domain",

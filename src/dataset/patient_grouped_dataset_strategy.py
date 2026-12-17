@@ -195,6 +195,14 @@ class PatientGroupedDatasetStrategy(BaseDatasetStrategy):
             self._validate_r2_prerequisites(y_train, y_val, y_test)
             yield fold_idx, n_folds, x_train, x_val, x_test, y_train, y_val, y_test
 
+    def _iter_folds(
+        self,
+        dataset_df: pd.DataFrame,
+        random_state: Optional[int],
+    ) -> Iterator[Tuple[Any, ...]]:
+        """Fold source for :meth:`prepare_dataset`; subclasses override this alone."""
+        return self._iter_patient_kfold_splits(dataset_df, random_state)
+
     def prepare_dataset(
         self,
         dataset_dict: Dict[str, pd.DataFrame],
@@ -218,7 +226,7 @@ class PatientGroupedDatasetStrategy(BaseDatasetStrategy):
             y_train,
             y_val,
             y_test,
-        ) in self._iter_patient_kfold_splits(dataset_df, random_state):
+        ) in self._iter_folds(dataset_df, random_state):
             y_test_actual = y_test.copy()
             target_col = y_test_actual.columns[0]
             fold_metadata = {"fold_idx": fold_idx, "n_splits": n_folds}

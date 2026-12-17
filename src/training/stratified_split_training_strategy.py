@@ -20,14 +20,19 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
     def _ranking_enabled(split_type: str, ranking_weight: float) -> bool:
         """Return whether ranking loss is active for this split."""
         return (
-            split_type in {"cell_stratified", "patient_grouped", "drug_stratified", "drug_cell_stratified"}
+            split_type in {"cell_stratified", "patient_grouped", "leave_source_out",
+                           "drug_stratified", "drug_cell_stratified"}
             and ranking_weight > 0
         )
 
     @staticmethod
     def _resolve_ranking_group_mode(split_type: str, ranking_group_mode: str) -> str:
         mode = str(ranking_group_mode or "auto").lower()
-        default_mode = "drug" if split_type in {"cell_stratified", "patient_grouped"} else "cell"
+        default_mode = (
+            "drug"
+            if split_type in {"cell_stratified", "patient_grouped", "leave_source_out"}
+            else "cell"
+        )
         if mode == "auto":
             return default_mode
         if mode in {"cell", "drug"}:

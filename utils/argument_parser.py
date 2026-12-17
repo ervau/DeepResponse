@@ -87,6 +87,13 @@ def argument_parser() -> argparse.Namespace:
         help="Dataset splitting strategy",
     )
     dataset_group.add_argument(
+        "--held_out_source",
+        default=None,
+        type=str,
+        help="Source held out as the test set by --split_type leave_source_out with "
+             "--n_splits 1. Leave unset and raise --n_splits to rotate over every source.",
+    )
+    dataset_group.add_argument(
         "--n_splits",
         default=defaults.n_splits,
         type=int,
@@ -501,6 +508,11 @@ def _resolve_training_mode_defaults(args: argparse.Namespace, defaults: DefaultC
 
 def _validate_training_mode(parser: ArgumentParser, args: argparse.Namespace) -> None:
     """Reject training mode combinations that have no meaning."""
+    if args.held_out_source and args.split_type != "leave_source_out":
+        parser.error(
+            f"--held_out_source only applies to --split_type leave_source_out, "
+            f"but --split_type is {args.split_type}."
+        )
     if args.training_mode == "standard":
         return
     if args.n_splits > 1:
